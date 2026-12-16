@@ -3,7 +3,8 @@
 Combines:
 1. Deterministic state/power rules for OFF and STANDBY regimes.
 2. Deterministic sensor/telemetry glitch flags (frozen sensor, prolonged dropout).
-3. Polynomial Ridge Regression baseline for RUNNING power prediction and z-score residuals.
+3. Polynomial Ridge Regression baseline for RUNNING power prediction with signed
+   (`positive_residual_z`, `negative_residual_z`) and `absolute_residual_z` scores.
 """
 
 from __future__ import annotations
@@ -26,6 +27,8 @@ from src.config import (
     ARTIFACTS_DIR,
     ASSET_CONFIGS,
     ASSET_IDS,
+    DEFAULT_HIGH_POWER_THRESHOLD,
+    DEFAULT_LOW_POWER_THRESHOLD,
     DROPOUT_MIN_MINUTES,
     STATE_COL,
 )
@@ -67,7 +70,13 @@ class DetectorMetadata:
     train_r2: float
     n_train_samples: int
     calibrated_threshold: float
+    high_power_threshold: float
+    low_power_threshold: float
+    enable_high_power_detection: bool
+    enable_low_power_detection: bool
+    include_low_power_in_primary_ml: bool
     val_healthy_p99: Optional[float]
+    val_healthy_neg_p99: Optional[float]
     off_power_max_kw: float
     standby_power_min_kw: float
     standby_power_max_kw: float
@@ -82,7 +91,12 @@ class HybridAssetDetector:
     def __init__(
         self,
         asset_id: str,
-        calibrated_threshold: float = 3.5,
+        calibrated_threshold: float = DEFAULT_HIGH_POWER_THRESHOLD,
+        high_power_threshold: Optional[float] = None,
+        low_power_threshold: float = DEFAULT_LOW_POWER_THRESHOLD,
+        enable_high_power_detection: bool = True,
+        enable_low_power_detection: bool = True,
+        include_low_power_in_primary_ml: bool = False,
     ) -> None:
         if asset_id not in ASSET_CONFIGS:
             raise KeyError(f"Unsupported asset_id '{asset_id}'. Expected one of {ASSET_IDS}.")
@@ -91,8 +105,20 @@ class HybridAssetDetector:
         self.cfg = ASSET_CONFIGS[asset_id]
         self.feature_cols = self.cfg.model_feature_cols
         self.pipeline: Pipeline = build_ridge_pipeline()
-        self.calibrated_threshold: float = float(calibrated_threshold)
+
+        resolved_high = (
+            float(calibrated_threshold)
+            if high_power_threshold is None
+            else float(high_power_threshold)
+        )
+        self.high_power_threshold: float = resolved_high
+        self.low_power_threshold: float = float(low_power_threshold)
+        self.enable_high_power_detection: bool = bool(enable_high_power_detection)
+        self.enable_low_power_detection: bool = bool(enable_low_power_detection)
+        self.include_low_power_in_primary_ml: bool = bool(include_low_power_in_primary_ml)
+
         self.val_healthy_p99: Optional[float] = None
+        self.val_healthy_neg_p99: Optional[float] = None
 
         self.train_residual_std: float = 1.0
         self.train_residual_mean: float = 0.0
@@ -101,6 +127,15 @@ class HybridAssetDetector:
         self.n_train_samples: int = 0
         self.trained_at_utc: str = ""
         self._is_fitted: bool = False
+
+    @property
+    def calibrated_threshold(self) -> float:
+        """Primary calibrated high-power residual z-score threshold."""
+        return self.high_power_threshold
+
+    @calibrated_threshold.setter
+    def calibrated_threshold(self, value: float) -> None:
+        self.high_power_threshold = float(value)
 
     def fit(self, train_df: pd.DataFrame) -> "HybridAssetDetector":
         """Fit the Polynomial Ridge baseline on healthy Train RUNNING observations."""
@@ -147,12 +182,26 @@ class HybridAssetDetector:
         self,
         df: pd.DataFrame,
         threshold: Optional[float] = None,
+        high_power_threshold: Optional[float] = None,
+        low_power_threshold: Optional[float] = None,
     ) -> pd.DataFrame:
-        """Score telemetry with expected power, residual z-scores, and rule flags."""
+        """Score telemetry with expected power, signed/absolute z-scores, and rule flags."""
         if not self._is_fitted:
             raise RuntimeError(f"Detector for '{self.asset_id}' must be fitted before scoring.")
 
-        active_threshold = float(self.calibrated_threshold if threshold is None else threshold)
+        if high_power_threshold is not None:
+            hi_thr = float(high_power_threshold)
+        elif threshold is not None:
+            hi_thr = float(threshold)
+        else:
+            hi_thr = float(self.high_power_threshold)
+
+        lo_thr = (
+            float(self.low_power_threshold)
+            if low_power_threshold is None
+            else float(low_power_threshold)
+        )
+
         out = df.copy()
         n = len(out)
 
@@ -177,8 +226,15 @@ class HybridAssetDetector:
 
         out["expected_power_kw"] = expected
         power_vals = pd.to_numeric(out["power_kw"], errors="coerce")
-        out["power_residual_kw"] = power_vals - out["expected_power_kw"]
-        out["residual_z"] = out["power_residual_kw"] / self.train_residual_std
+
+        # Preserve signed residual and provide signed + absolute z-scores
+        signed_res = power_vals - out["expected_power_kw"]
+        signed_z = signed_res / self.train_residual_std
+        out["power_residual_kw"] = signed_res
+        out["residual_z"] = signed_z
+        out["positive_residual_z"] = signed_z.clip(lower=0.0)
+        out["negative_residual_z"] = (-signed_z).clip(lower=0.0)
+        out["absolute_residual_z"] = signed_z.abs()
 
         # 3. Deterministic Physics & Sensor Rules
         off_violation = (
@@ -208,17 +264,44 @@ class HybridAssetDetector:
         out["missing_run_length"] = miss_runs
         out["comm_dropout_flag"] = (miss_runs >= DROPOUT_MIN_MINUTES).astype(bool)
 
-        # 4. ML residual anomaly flag (RUNNING only, excluding deterministic flags)
         det_active = (
             out["state_power_violation"]
             | out["frozen_sensor_flag"]
             | out["comm_dropout_flag"]
         )
+        out["rule_anomaly"] = det_active.astype(bool)
+
+        # 4. Pure ML residual anomaly flags (RUNNING only)
+        is_running = states == "RUNNING"
+        ml_high_raw = (
+            is_running
+            & self.enable_high_power_detection
+            & out["positive_residual_z"].notna()
+            & (out["positive_residual_z"] > hi_thr)
+        )
+        ml_low_raw = (
+            is_running
+            & self.enable_low_power_detection
+            & out["negative_residual_z"].notna()
+            & (out["negative_residual_z"] > lo_thr)
+        )
+
+        # Unmasked ML signals (for standalone ML-only evaluation)
+        out["ml_high_power_anomaly_raw"] = ml_high_raw.astype(bool)
+        out["ml_low_power_anomaly_raw"] = ml_low_raw.astype(bool)
+        out["ml_only_power_anomaly"] = (
+            (ml_high_raw | ml_low_raw)
+            if self.include_low_power_in_primary_ml
+            else ml_high_raw
+        ).astype(bool)
+
+        # Hybrid ML flags (avoid duplicate triggers when deterministic rule is active)
+        out["ml_high_power_anomaly"] = (ml_high_raw & (~det_active)).astype(bool)
+        out["ml_low_power_anomaly"] = (ml_low_raw & (~det_active)).astype(bool)
         out["ml_power_anomaly"] = (
-            (states == "RUNNING")
-            & out["residual_z"].notna()
-            & (out["residual_z"].abs() > active_threshold)
-            & (~det_active)
+            (out["ml_high_power_anomaly"] | out["ml_low_power_anomaly"])
+            if self.include_low_power_in_primary_ml
+            else out["ml_high_power_anomaly"]
         ).astype(bool)
 
         out["is_anomaly"] = (det_active | out["ml_power_anomaly"]).astype(bool)
@@ -234,8 +317,14 @@ class HybridAssetDetector:
             train_rmse_kw=self.train_rmse_kw,
             train_r2=self.train_r2,
             n_train_samples=self.n_train_samples,
-            calibrated_threshold=self.calibrated_threshold,
+            calibrated_threshold=self.high_power_threshold,
+            high_power_threshold=self.high_power_threshold,
+            low_power_threshold=self.low_power_threshold,
+            enable_high_power_detection=self.enable_high_power_detection,
+            enable_low_power_detection=self.enable_low_power_detection,
+            include_low_power_in_primary_ml=self.include_low_power_in_primary_ml,
             val_healthy_p99=self.val_healthy_p99,
+            val_healthy_neg_p99=self.val_healthy_neg_p99,
             off_power_max_kw=self.cfg.off_power_max_kw,
             standby_power_min_kw=self.cfg.standby_power_min_kw,
             standby_power_max_kw=self.cfg.standby_power_max_kw,
@@ -279,9 +368,18 @@ class HybridAssetDetector:
             )
 
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        hi_thr = float(meta.get("high_power_threshold", meta["calibrated_threshold"]))
+        lo_thr = float(meta.get("low_power_threshold", DEFAULT_LOW_POWER_THRESHOLD))
         detector = cls(
             asset_id=asset_id,
-            calibrated_threshold=float(meta["calibrated_threshold"]),
+            calibrated_threshold=hi_thr,
+            high_power_threshold=hi_thr,
+            low_power_threshold=lo_thr,
+            enable_high_power_detection=bool(meta.get("enable_high_power_detection", True)),
+            enable_low_power_detection=bool(meta.get("enable_low_power_detection", True)),
+            include_low_power_in_primary_ml=bool(
+                meta.get("include_low_power_in_primary_ml", False)
+            ),
         )
         detector.pipeline = joblib.load(model_path)
         detector.feature_cols = tuple(meta["feature_cols"])
@@ -292,6 +390,11 @@ class HybridAssetDetector:
         detector.n_train_samples = int(meta["n_train_samples"])
         detector.val_healthy_p99 = (
             float(meta["val_healthy_p99"]) if meta.get("val_healthy_p99") is not None else None
+        )
+        detector.val_healthy_neg_p99 = (
+            float(meta["val_healthy_neg_p99"])
+            if meta.get("val_healthy_neg_p99") is not None
+            else None
         )
         detector.trained_at_utc = str(meta["trained_at_utc"])
         detector._is_fitted = True
