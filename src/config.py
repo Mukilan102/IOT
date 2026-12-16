@@ -102,6 +102,9 @@ INCIDENT_MERGE_GAP_MIN: int = 2
 THRESHOLD_SWEEP_MIN: float = 2.0
 THRESHOLD_SWEEP_MAX: float = 6.0
 THRESHOLD_SWEEP_STEP: float = 0.25
+DEFAULT_HIGH_POWER_THRESHOLD: float = 3.5
+DEFAULT_LOW_POWER_THRESHOLD: float = 3.5
+GRADUAL_DEGRADATION_DETECTABLE_PCT: float = 0.05
 
 # ---------------------------------------------------------------------------
 # Asset Configurations & Physical Bounds

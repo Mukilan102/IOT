@@ -466,10 +466,10 @@ def _inject_faults_and_glitches(
         occupied[start_idx:end_idx] = True
 
         inc_id = f"{cfg.asset_id}_{split_name}_degradation_{inc_num:02d}"
-        start_pct = 0.05
+        start_pct = 0.0
         end_pct = float(rng.uniform(*end_pct_range))
         progress = np.linspace(0.0, 1.0, dur)
-        # Curved fouling/wear ramp (5% to 20-30%)
+        # Curved fouling/wear ramp starting gradually from 0% at onset to 20-30%
         mult = 1.0 + start_pct + (end_pct - start_pct) * (progress ** 1.35)
 
         seg_running = states[start_idx:end_idx] == "RUNNING"
