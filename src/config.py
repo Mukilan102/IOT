@@ -18,6 +18,8 @@ import pandas as pd
 PROJECT_ROOT: Path = Path(__file__).resolve().parent.parent
 DATA_DIR: Path = PROJECT_ROOT / "data"
 ARTIFACTS_DIR: Path = PROJECT_ROOT / "artifacts"
+REPORTS_DIR: Path = PROJECT_ROOT / "reports"
+FIGURES_DIR: Path = REPORTS_DIR / "figures"
 
 RANDOM_SEED: int = 42
 
@@ -91,6 +93,17 @@ LONG_BASELINE_WINDOW_MIN: int = 24 * 60   # 24 hours (1,440 min)
 WORKLOAD_EPSILON: float = 1e-3
 
 # ---------------------------------------------------------------------------
+# Hybrid Detection, Alarm Persistence & Threshold Calibration Constants
+# ---------------------------------------------------------------------------
+DROPOUT_MIN_MINUTES: int = 5
+PERSISTENCE_WINDOW_MIN: int = 5
+PERSISTENCE_MIN_COUNT: int = 3
+INCIDENT_MERGE_GAP_MIN: int = 2
+THRESHOLD_SWEEP_MIN: float = 2.0
+THRESHOLD_SWEEP_MAX: float = 6.0
+THRESHOLD_SWEEP_STEP: float = 0.25
+
+# ---------------------------------------------------------------------------
 # Asset Configurations & Physical Bounds
 # ---------------------------------------------------------------------------
 @dataclass(frozen=True)
@@ -102,9 +115,13 @@ class AssetConfig:
     display_name: str
     sensor_cols: Tuple[str, ...]
     primary_frozen_sensors: Tuple[str, ...]
+    model_feature_cols: Tuple[str, ...]
     physical_bounds: Dict[str, Tuple[float, float]]
     standby_power_kw: float
+    standby_power_min_kw: float
+    standby_power_max_kw: float
     off_power_kw: float
+    off_power_max_kw: float
     workload_col: str
 
 
@@ -124,6 +141,12 @@ ASSET_CONFIGS: Dict[str, AssetConfig] = {
             "inlet_temp_c",
             "outlet_temp_c",
         ),
+        model_feature_cols=(
+            "chilled_water_flow_lps",
+            "inlet_temp_c",
+            "outlet_temp_c",
+            "delta_t_c",
+        ),
         physical_bounds={
             "chilled_water_flow_lps": (0.0, 120.0),
             "inlet_temp_c": (0.0, 45.0),
@@ -131,7 +154,10 @@ ASSET_CONFIGS: Dict[str, AssetConfig] = {
             "power_kw": (0.0, 450.0),
         },
         standby_power_kw=8.5,
+        standby_power_min_kw=5.0,
+        standby_power_max_kw=12.0,
         off_power_kw=0.0,
+        off_power_max_kw=1.0,
         workload_col="chilled_water_flow_lps",
     ),
     "compressor_01": AssetConfig(
@@ -149,6 +175,11 @@ ASSET_CONFIGS: Dict[str, AssetConfig] = {
             "discharge_pressure_bar",
             "motor_temp_c",
         ),
+        model_feature_cols=(
+            "airflow_cfm",
+            "discharge_pressure_bar",
+            "motor_temp_c",
+        ),
         physical_bounds={
             "airflow_cfm": (0.0, 2500.0),
             "discharge_pressure_bar": (0.0, 18.0),
@@ -156,7 +187,10 @@ ASSET_CONFIGS: Dict[str, AssetConfig] = {
             "power_kw": (0.0, 400.0),
         },
         standby_power_kw=6.0,
+        standby_power_min_kw=3.5,
+        standby_power_max_kw=8.5,
         off_power_kw=0.0,
+        off_power_max_kw=1.0,
         workload_col="airflow_cfm",
     ),
     "pump_01": AssetConfig(
@@ -174,6 +208,11 @@ ASSET_CONFIGS: Dict[str, AssetConfig] = {
             "diff_pressure_bar",
             "vibration_mms",
         ),
+        model_feature_cols=(
+            "flow_rate_lpm",
+            "diff_pressure_bar",
+            "vibration_mms",
+        ),
         physical_bounds={
             "flow_rate_lpm": (0.0, 3000.0),
             "diff_pressure_bar": (0.0, 15.0),
@@ -181,7 +220,10 @@ ASSET_CONFIGS: Dict[str, AssetConfig] = {
             "power_kw": (0.0, 150.0),
         },
         standby_power_kw=1.8,
+        standby_power_min_kw=0.8,
+        standby_power_max_kw=3.0,
         off_power_kw=0.0,
+        off_power_max_kw=0.5,
         workload_col="flow_rate_lpm",
     ),
 }
