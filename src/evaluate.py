@@ -1,4 +1,4 @@
-"""Evaluation metrics, latency breakdown, JSON reporting, and diagnostic plots."""
+"""Evaluation metrics, ML vs Rule attribution, latency audit, and diagnostic plots."""
 
 from __future__ import annotations
 
@@ -21,9 +21,10 @@ import pandas as pd
 from src.alarms import (
     CalibrationResult,
     GroundTruthInterval,
+    IncidentMatchResult,
     extract_ground_truth_intervals,
     extract_incidents,
-    score_incident_overlap,
+    match_incidents_one_to_one,
 )
 from src.config import (
     ASSET_CONFIGS,
@@ -43,6 +44,8 @@ FAULT_LATENCY_TYPES: Tuple[str, ...] = (
     "dropout",
 )
 
+DETECTION_MODES: Tuple[str, ...] = ("ml_only", "rule_only", "hybrid")
+
 
 @dataclass
 class AssetEvaluationResult:
@@ -50,85 +53,109 @@ class AssetEvaluationResult:
 
     asset_id: str
     metrics: Dict[str, Any]
-    latency_by_fault_type: Dict[str, Dict[str, Any]]
-    pred_incidents: pd.DataFrame
+    pred_incidents_by_mode: Dict[str, pd.DataFrame]
+    low_power_incidents: pd.DataFrame
     gt_intervals: List[GroundTruthInterval]
     scored_df: pd.DataFrame
 
 
-def _compute_latency_breakdown(
+def _summarize_mode_against_gt(
     pred_incidents: pd.DataFrame,
     gt_intervals: Sequence[GroundTruthInterval],
-) -> Tuple[List[Dict[str, Any]], Dict[str, Dict[str, Any]]]:
-    """Compute per-incident and per-fault-type detection latencies."""
-    pred_starts = (
-        pd.to_datetime(pred_incidents["start_time"], utc=True).tolist()
-        if not pred_incidents.empty
-        else []
-    )
-    pred_ends = (
-        pd.to_datetime(pred_incidents["end_time"], utc=True).tolist()
-        if not pred_incidents.empty
-        else []
-    )
+    test_days: float,
+) -> Tuple[Dict[str, Any], IncidentMatchResult]:
+    """Compute strict 1-to-1 metrics and onset/detectable latency breakdown for one mode."""
+    match_res = match_incidents_one_to_one(pred_incidents, gt_intervals)
+    gt_idx_to_pair = {m.gt_idx: m for m in match_res.matched_pairs}
 
-    per_gt_records: List[Dict[str, Any]] = []
-    for g in gt_intervals:
-        overlapping = [
-            p_s for p_s, p_e in zip(pred_starts, pred_ends)
-            if p_s <= g.end_time and p_e >= g.start_time
-        ]
-        detected = len(overlapping) > 0
-        if detected:
-            first_alert = min(overlapping)
-            lat_min = max(0.0, (first_alert - g.start_time).total_seconds() / 60.0)
-            lat_hr = lat_min / 60.0
-        else:
-            first_alert = None
-            lat_min = None
-            lat_hr = None
+    onset_lats = [m.latency_from_onset_minutes for m in match_res.matched_pairs]
+    det_lats = [
+        m.latency_from_detectable_minutes
+        for m in match_res.matched_pairs
+        if m.latency_from_detectable_minutes is not None
+    ]
 
-        per_gt_records.append(
-            {
-                "incident_id": g.incident_id,
-                "fault_type": g.fault_type,
-                "start_time": g.start_time.isoformat(),
-                "end_time": g.end_time.isoformat(),
-                "duration_minutes": g.duration_minutes,
-                "detected": detected,
-                "first_alert_time": first_alert.isoformat() if first_alert is not None else None,
-                "latency_minutes": round(lat_min, 2) if lat_min is not None else None,
-                "latency_hours": round(lat_hr, 4) if lat_hr is not None else None,
-            }
-        )
+    mean_onset_m = float(np.mean(onset_lats)) if onset_lats else None
+    mean_det_m = float(np.mean(det_lats)) if det_lats else None
 
     by_type: Dict[str, Dict[str, Any]] = {}
     for f_type in FAULT_LATENCY_TYPES:
-        subset = [r for r in per_gt_records if r["fault_type"] == f_type]
-        detected_lats = [r["latency_minutes"] for r in subset if r["latency_minutes"] is not None]
-        if detected_lats:
-            mean_m = float(np.mean(detected_lats))
-            min_m = float(np.min(detected_lats))
-            max_m = float(np.max(detected_lats))
+        gt_indices = [idx for idx, g in enumerate(gt_intervals) if g.fault_type == f_type]
+        matched_for_type = [gt_idx_to_pair[i] for i in gt_indices if i in gt_idx_to_pair]
+
+        type_onset = [m.latency_from_onset_minutes for m in matched_for_type]
+        type_det = [
+            m.latency_from_detectable_minutes
+            for m in matched_for_type
+            if m.latency_from_detectable_minutes is not None
+        ]
+
+        if type_onset:
+            mo = float(np.mean(type_onset))
+            md = float(np.mean(type_det)) if type_det else None
             by_type[f_type] = {
-                "total_incidents": len(subset),
-                "detected_incidents": len(detected_lats),
-                "mean_latency_minutes": round(mean_m, 2),
-                "mean_latency_hours": round(mean_m / 60.0, 4),
-                "min_latency_minutes": round(min_m, 2),
-                "max_latency_minutes": round(max_m, 2),
+                "total_incidents": len(gt_indices),
+                "detected_incidents": len(matched_for_type),
+                "mean_latency_from_onset_minutes": round(mo, 2),
+                "mean_latency_from_onset_hours": round(mo / 60.0, 4),
+                "min_latency_from_onset_minutes": round(float(np.min(type_onset)), 2),
+                "max_latency_from_onset_minutes": round(float(np.max(type_onset)), 2),
+                "mean_latency_from_detectable_minutes": round(md, 2) if md is not None else None,
+                "mean_latency_from_detectable_hours": round(md / 60.0, 4) if md is not None else None,
             }
         else:
             by_type[f_type] = {
-                "total_incidents": len(subset),
+                "total_incidents": len(gt_indices),
                 "detected_incidents": 0,
-                "mean_latency_minutes": None,
-                "mean_latency_hours": None,
-                "min_latency_minutes": None,
-                "max_latency_minutes": None,
+                "mean_latency_from_onset_minutes": None,
+                "mean_latency_from_onset_hours": None,
+                "min_latency_from_onset_minutes": None,
+                "max_latency_from_onset_minutes": None,
+                "mean_latency_from_detectable_minutes": None,
+                "mean_latency_from_detectable_hours": None,
             }
 
-    return per_gt_records, by_type
+    summary = {
+        "precision": round(match_res.precision, 4),
+        "recall": round(match_res.recall, 4),
+        "f1": round(match_res.f1, 4),
+        "tp": int(match_res.tp),
+        "fp": int(match_res.fp),
+        "fn": int(match_res.fn),
+        "total_predicted_incidents": int(len(pred_incidents)),
+        "total_ground_truth_intervals": int(len(gt_intervals)),
+        "false_alarms_per_day": round(match_res.fp / max(test_days, 1e-6), 4),
+        "mean_latency_from_onset_minutes": round(mean_onset_m, 2) if mean_onset_m is not None else None,
+        "mean_latency_from_onset_hours": (
+            round(mean_onset_m / 60.0, 4) if mean_onset_m is not None else None
+        ),
+        "mean_latency_from_detectable_minutes": (
+            round(mean_det_m, 2) if mean_det_m is not None else None
+        ),
+        "mean_latency_from_detectable_hours": (
+            round(mean_det_m / 60.0, 4) if mean_det_m is not None else None
+        ),
+        "latency_by_fault_type": by_type,
+    }
+    return summary, match_res
+
+
+def _serialize_incidents(incidents_df: pd.DataFrame) -> List[Dict[str, Any]]:
+    records: List[Dict[str, Any]] = []
+    for _, row in incidents_df.iterrows():
+        records.append(
+            {
+                "asset_id": str(row["asset_id"]),
+                "start_time": pd.Timestamp(row["start_time"]).isoformat(),
+                "end_time": pd.Timestamp(row["end_time"]).isoformat(),
+                "duration_minutes": int(row["duration_minutes"]),
+                "max_residual_kw": float(row["max_residual_kw"]),
+                "mean_residual_kw": float(row["mean_residual_kw"]),
+                "trigger_type": str(row["trigger_type"]),
+                "detection_source": str(row.get("detection_source", "unknown")),
+            }
+        )
+    return records
 
 
 def evaluate_asset_test(
@@ -136,7 +163,7 @@ def evaluate_asset_test(
     test_df: pd.DataFrame,
     test_days: Optional[float] = None,
 ) -> AssetEvaluationResult:
-    """Evaluate a calibrated detector on the held-out Test split."""
+    """Evaluate ML-only, Rule-only, and Hybrid detection on the held-out Test split."""
     if SPLIT_COL in test_df.columns:
         test_sub = test_df[test_df[SPLIT_COL] == "test"].copy()
         if test_sub.empty:
@@ -146,17 +173,85 @@ def evaluate_asset_test(
 
     days = float(TEST_DAYS[1] - TEST_DAYS[0] + 1) if test_days is None else float(test_days)
     scored_df = detector.score(test_sub)
-    pred_incidents = extract_incidents(scored_df, asset_id=detector.asset_id)
-    gt_intervals = extract_ground_truth_intervals(test_sub, asset_id=detector.asset_id)
 
-    overlap = score_incident_overlap(pred_incidents, gt_intervals)
-    per_gt_records, by_type = _compute_latency_breakdown(pred_incidents, gt_intervals)
+    gt_intervals = extract_ground_truth_intervals(
+        test_sub,
+        asset_id=detector.asset_id,
+        detectable_sigma=detector.high_power_threshold,
+        train_residual_std=detector.train_residual_std,
+    )
 
-    detected_lats = [r["latency_minutes"] for r in per_gt_records if r["latency_minutes"] is not None]
-    mean_lat_min = float(np.mean(detected_lats)) if detected_lats else None
-    mean_lat_hr = mean_lat_min / 60.0 if mean_lat_min is not None else None
+    pred_by_mode: Dict[str, pd.DataFrame] = {
+        mode: extract_incidents(scored_df, asset_id=detector.asset_id, mode=mode)
+        for mode in DETECTION_MODES
+    }
+    low_power_incidents = extract_incidents(scored_df, asset_id=detector.asset_id, mode="low_power")
 
-    # Healthy RUNNING regression accuracy on Test (sanity check)
+    mode_summaries: Dict[str, Dict[str, Any]] = {}
+    mode_matches: Dict[str, IncidentMatchResult] = {}
+    for mode in DETECTION_MODES:
+        summary, match_res = _summarize_mode_against_gt(pred_by_mode[mode], gt_intervals, days)
+        mode_summaries[mode] = summary
+        mode_matches[mode] = match_res
+
+    # Per-ground-truth-incident attribution across mechanisms
+    gt_attribution: List[Dict[str, Any]] = []
+    match_maps = {
+        mode: {m.gt_idx: m for m in mode_matches[mode].matched_pairs}
+        for mode in DETECTION_MODES
+    }
+
+    for gt_idx, g in enumerate(gt_intervals):
+        entry: Dict[str, Any] = {
+            "incident_id": g.incident_id,
+            "fault_type": g.fault_type,
+            "fault_start_time": g.start_time.isoformat(),
+            "fault_end_time": g.end_time.isoformat(),
+            "detectable_start_time": (
+                g.detectable_start_time.isoformat()
+                if g.detectable_start_time is not None
+                else None
+            ),
+            "duration_minutes": g.duration_minutes,
+        }
+
+        for mode in DETECTION_MODES:
+            pair = match_maps[mode].get(gt_idx)
+            if pair is not None:
+                pred_row = pred_by_mode[mode].iloc[pair.pred_idx]
+                entry[f"detected_by_{mode}"] = True
+                entry[f"{mode}_trigger_type"] = str(pred_row["trigger_type"])
+                entry[f"{mode}_detection_source"] = str(pred_row["detection_source"])
+                entry[f"{mode}_first_alert_time"] = pd.Timestamp(pred_row["start_time"]).isoformat()
+                entry[f"{mode}_latency_from_onset_minutes"] = round(
+                    pair.latency_from_onset_minutes, 2
+                )
+                entry[f"{mode}_latency_from_onset_hours"] = round(
+                    pair.latency_from_onset_minutes / 60.0, 4
+                )
+                entry[f"{mode}_latency_from_detectable_minutes"] = (
+                    round(pair.latency_from_detectable_minutes, 2)
+                    if pair.latency_from_detectable_minutes is not None
+                    else None
+                )
+                entry[f"{mode}_latency_from_detectable_hours"] = (
+                    round(pair.latency_from_detectable_minutes / 60.0, 4)
+                    if pair.latency_from_detectable_minutes is not None
+                    else None
+                )
+            else:
+                entry[f"detected_by_{mode}"] = False
+                entry[f"{mode}_trigger_type"] = None
+                entry[f"{mode}_detection_source"] = None
+                entry[f"{mode}_first_alert_time"] = None
+                entry[f"{mode}_latency_from_onset_minutes"] = None
+                entry[f"{mode}_latency_from_onset_hours"] = None
+                entry[f"{mode}_latency_from_detectable_minutes"] = None
+                entry[f"{mode}_latency_from_detectable_hours"] = None
+
+        gt_attribution.append(entry)
+
+    # Healthy RUNNING regression accuracy on Test
     healthy_run = (
         (scored_df[STATE_COL] == "RUNNING")
         & scored_df["expected_power_kw"].notna()
@@ -167,8 +262,8 @@ def evaluate_asset_test(
     if "fault_type" in scored_df.columns:
         healthy_run &= scored_df["fault_type"] == "none"
 
-    if healthy_run.any():
-        healthy_rmse = float(
+    healthy_rmse = (
+        float(
             np.sqrt(
                 np.mean(
                     (
@@ -178,58 +273,137 @@ def evaluate_asset_test(
                 )
             )
         )
-    else:
-        healthy_rmse = 0.0
+        if healthy_run.any()
+        else 0.0
+    )
 
-    # Serialize predicted incidents cleanly
-    pred_records: List[Dict[str, Any]] = []
-    for _, row in pred_incidents.iterrows():
-        pred_records.append(
-            {
-                "asset_id": str(row["asset_id"]),
-                "start_time": pd.Timestamp(row["start_time"]).isoformat(),
-                "end_time": pd.Timestamp(row["end_time"]).isoformat(),
-                "duration_minutes": int(row["duration_minutes"]),
-                "max_residual_kw": float(row["max_residual_kw"]),
-                "mean_residual_kw": float(row["mean_residual_kw"]),
-                "trigger_type": str(row["trigger_type"]),
-            }
-        )
-
+    hybrid_m = mode_summaries["hybrid"]
     metrics: Dict[str, Any] = {
         "asset_id": detector.asset_id,
         "test_days": days,
-        "calibrated_threshold": float(detector.calibrated_threshold),
+        "high_power_threshold": float(detector.high_power_threshold),
+        "low_power_threshold": float(detector.low_power_threshold),
+        "calibrated_threshold": float(detector.high_power_threshold),
         "val_healthy_p99": detector.val_healthy_p99,
+        "val_healthy_neg_p99": detector.val_healthy_neg_p99,
         "train_r2": round(detector.train_r2, 6),
         "train_rmse_kw": round(detector.train_rmse_kw, 4),
         "train_residual_std_kw": round(detector.train_residual_std, 4),
         "test_healthy_rmse_kw": round(healthy_rmse, 4),
-        "precision": round(overlap["precision"], 4),
-        "recall": round(overlap["recall"], 4),
-        "f1": round(overlap["f1"], 4),
-        "tp_predicted": int(overlap["tp_predicted"]),
-        "false_incidents": int(overlap["false_incidents"]),
-        "false_alarms_per_day": round(overlap["false_incidents"] / days, 4),
-        "tp_ground_truth": int(overlap["tp_ground_truth"]),
-        "missed_ground_truth": int(overlap["missed_ground_truth"]),
-        "total_predicted_incidents": int(len(pred_incidents)),
-        "total_ground_truth_intervals": int(len(gt_intervals)),
-        "mean_latency_minutes": round(mean_lat_min, 2) if mean_lat_min is not None else None,
-        "mean_latency_hours": round(mean_lat_hr, 4) if mean_lat_hr is not None else None,
-        "latency_by_fault_type": by_type,
-        "ground_truth_incidents": per_gt_records,
-        "predicted_incidents": pred_records,
+        # Top-level hybrid summary (1-to-1 matched)
+        **hybrid_m,
+        "by_mechanism": mode_summaries,
+        "low_power_anomalies": {
+            "count": int(len(low_power_incidents)),
+            "incidents": _serialize_incidents(low_power_incidents),
+        },
+        "ground_truth_incidents": gt_attribution,
+        "predicted_incidents": _serialize_incidents(pred_by_mode["hybrid"]),
     }
 
     return AssetEvaluationResult(
         asset_id=detector.asset_id,
         metrics=metrics,
-        latency_by_fault_type=by_type,
-        pred_incidents=pred_incidents,
+        pred_incidents_by_mode=pred_by_mode,
+        low_power_incidents=low_power_incidents,
         gt_intervals=gt_intervals,
         scored_df=scored_df,
     )
+
+
+def _aggregate_system_mode(
+    asset_results: Dict[str, AssetEvaluationResult],
+    mode: str,
+) -> Dict[str, Any]:
+    """Aggregate one detection mode (ml_only / rule_only / hybrid) across all assets."""
+    tot_tp = 0
+    tot_fp = 0
+    tot_fn = 0
+    tot_pred = 0
+    tot_gt = 0
+    tot_asset_days = 0.0
+    days_per_asset = 0.0
+
+    all_onset_lats: List[float] = []
+    all_det_lats: List[float] = []
+    all_gt_entries: List[Dict[str, Any]] = []
+
+    for res in asset_results.values():
+        m_mode = res.metrics["by_mechanism"][mode]
+        tot_tp += m_mode["tp"]
+        tot_fp += m_mode["fp"]
+        tot_fn += m_mode["fn"]
+        tot_pred += m_mode["total_predicted_incidents"]
+        tot_gt += m_mode["total_ground_truth_intervals"]
+        days_per_asset = res.metrics["test_days"]
+        tot_asset_days += days_per_asset
+
+        for g_entry in res.metrics["ground_truth_incidents"]:
+            all_gt_entries.append(g_entry)
+            if g_entry.get(f"detected_by_{mode}"):
+                all_onset_lats.append(float(g_entry[f"{mode}_latency_from_onset_minutes"]))
+                if g_entry.get(f"{mode}_latency_from_detectable_minutes") is not None:
+                    all_det_lats.append(float(g_entry[f"{mode}_latency_from_detectable_minutes"]))
+
+    precision = tot_tp / (tot_tp + tot_fp) if (tot_tp + tot_fp) > 0 else 0.0
+    recall = tot_tp / (tot_tp + tot_fn) if (tot_tp + tot_fn) > 0 else 1.0
+    f1 = 2.0 * precision * recall / (precision + recall) if (precision + recall) > 0.0 else 0.0
+
+    mean_onset = float(np.mean(all_onset_lats)) if all_onset_lats else None
+    mean_det = float(np.mean(all_det_lats)) if all_det_lats else None
+
+    by_type: Dict[str, Dict[str, Any]] = {}
+    for f_type in FAULT_LATENCY_TYPES:
+        sub = [g for g in all_gt_entries if g["fault_type"] == f_type]
+        det_sub = [g for g in sub if g.get(f"detected_by_{mode}")]
+        onset_list = [float(g[f"{mode}_latency_from_onset_minutes"]) for g in det_sub]
+        det_list = [
+            float(g[f"{mode}_latency_from_detectable_minutes"])
+            for g in det_sub
+            if g.get(f"{mode}_latency_from_detectable_minutes") is not None
+        ]
+        if onset_list:
+            mo = float(np.mean(onset_list))
+            md = float(np.mean(det_list)) if det_list else None
+            by_type[f_type] = {
+                "total_incidents": len(sub),
+                "detected_incidents": len(det_sub),
+                "mean_latency_from_onset_minutes": round(mo, 2),
+                "mean_latency_from_onset_hours": round(mo / 60.0, 4),
+                "mean_latency_from_detectable_minutes": round(md, 2) if md is not None else None,
+                "mean_latency_from_detectable_hours": round(md / 60.0, 4) if md is not None else None,
+            }
+        else:
+            by_type[f_type] = {
+                "total_incidents": len(sub),
+                "detected_incidents": 0,
+                "mean_latency_from_onset_minutes": None,
+                "mean_latency_from_onset_hours": None,
+                "mean_latency_from_detectable_minutes": None,
+                "mean_latency_from_detectable_hours": None,
+            }
+
+    return {
+        "precision": round(precision, 4),
+        "recall": round(recall, 4),
+        "f1": round(f1, 4),
+        "tp": tot_tp,
+        "fp": tot_fp,
+        "fn": tot_fn,
+        "total_predicted_incidents": tot_pred,
+        "total_ground_truth_intervals": tot_gt,
+        "false_alarms_per_day_system": round(tot_fp / max(days_per_asset, 1.0), 4),
+        "false_alarms_per_asset_day": round(tot_fp / max(tot_asset_days, 1.0), 4),
+        "mean_latency_from_onset_minutes": round(mean_onset, 2) if mean_onset is not None else None,
+        "mean_latency_from_onset_hours": (
+            round(mean_onset / 60.0, 4) if mean_onset is not None else None
+        ),
+        "mean_latency_from_detectable_minutes": round(mean_det, 2) if mean_det is not None else None,
+        "mean_latency_from_detectable_hours": (
+            round(mean_det / 60.0, 4) if mean_det is not None else None
+        ),
+        "latency_by_fault_type": by_type,
+    }
 
 
 def evaluate_system(
@@ -238,90 +412,34 @@ def evaluate_system(
 ) -> Dict[str, Any]:
     """Build combined per-asset and system-level evaluation report."""
     per_asset: Dict[str, Any] = {}
-    all_gt_records: List[Dict[str, Any]] = []
-
-    tot_tp_pred = 0
-    tot_fp_pred = 0
-    tot_tp_gt = 0
-    tot_fn_gt = 0
-    tot_days = 0.0
-    test_days_per_asset = 0.0
-
     for asset_id, res in asset_results.items():
         m = dict(res.metrics)
         if calibration_results and asset_id in calibration_results:
             cal = calibration_results[asset_id]
             m["calibration"] = {
                 "best_threshold": cal.best_threshold,
+                "low_power_threshold": cal.low_power_threshold,
                 "val_f1": round(cal.best_f1, 4),
                 "val_precision": round(cal.best_precision, 4),
                 "val_recall": round(cal.best_recall, 4),
-                "healthy_val_abs_z_p99": round(cal.healthy_val_p99, 4),
-                "healthy_val_signed_z_p99": round(cal.healthy_val_signed_p99, 4),
+                "healthy_val_pos_z_p99": round(cal.healthy_val_p99, 4),
+                "healthy_val_neg_z_p99": round(cal.healthy_val_neg_p99, 4),
+                "healthy_val_abs_z_p99": round(cal.healthy_val_abs_p99, 4),
             }
         per_asset[asset_id] = m
 
-        tot_tp_pred += m["tp_predicted"]
-        tot_fp_pred += m["false_incidents"]
-        tot_tp_gt += m["tp_ground_truth"]
-        tot_fn_gt += m["missed_ground_truth"]
-        tot_days += m["test_days"]
-        test_days_per_asset = m["test_days"]
-        all_gt_records.extend(m["ground_truth_incidents"])
-
-    total_pred = tot_tp_pred + tot_fp_pred
-    total_gt = tot_tp_gt + tot_fn_gt
-
-    sys_precision = tot_tp_pred / total_pred if total_pred > 0 else 1.0
-    sys_recall = tot_tp_gt / total_gt if total_gt > 0 else 1.0
-    sys_f1 = (
-        2.0 * sys_precision * sys_recall / (sys_precision + sys_recall)
-        if (sys_precision + sys_recall) > 0.0
-        else 0.0
-    )
-
-    all_lats = [r["latency_minutes"] for r in all_gt_records if r["latency_minutes"] is not None]
-    sys_lat_min = float(np.mean(all_lats)) if all_lats else None
-    sys_lat_hr = sys_lat_min / 60.0 if sys_lat_min is not None else None
-
-    sys_latency_by_type: Dict[str, Dict[str, Any]] = {}
-    for f_type in FAULT_LATENCY_TYPES:
-        sub = [r for r in all_gt_records if r["fault_type"] == f_type]
-        lats = [r["latency_minutes"] for r in sub if r["latency_minutes"] is not None]
-        if lats:
-            mean_m = float(np.mean(lats))
-            sys_latency_by_type[f_type] = {
-                "total_incidents": len(sub),
-                "detected_incidents": len(lats),
-                "mean_latency_minutes": round(mean_m, 2),
-                "mean_latency_hours": round(mean_m / 60.0, 4),
-            }
-        else:
-            sys_latency_by_type[f_type] = {
-                "total_incidents": len(sub),
-                "detected_incidents": 0,
-                "mean_latency_minutes": None,
-                "mean_latency_hours": None,
-            }
+    by_mechanism = {
+        mode: _aggregate_system_mode(asset_results, mode) for mode in DETECTION_MODES
+    }
+    hybrid_sys = by_mechanism["hybrid"]
+    first_days = next(iter(asset_results.values())).metrics["test_days"] if asset_results else 0.0
 
     system_summary: Dict[str, Any] = {
         "n_assets": len(asset_results),
-        "test_days_per_asset": test_days_per_asset,
-        "total_asset_days": tot_days,
-        "precision": round(sys_precision, 4),
-        "recall": round(sys_recall, 4),
-        "f1": round(sys_f1, 4),
-        "tp_predicted": tot_tp_pred,
-        "false_incidents": tot_fp_pred,
-        "false_alarms_per_day_system": round(
-            tot_fp_pred / max(test_days_per_asset, 1.0), 4
-        ),
-        "false_alarms_per_asset_day": round(tot_fp_pred / max(tot_days, 1.0), 4),
-        "tp_ground_truth": tot_tp_gt,
-        "missed_ground_truth": tot_fn_gt,
-        "mean_latency_minutes": round(sys_lat_min, 2) if sys_lat_min is not None else None,
-        "mean_latency_hours": round(sys_lat_hr, 4) if sys_lat_hr is not None else None,
-        "latency_by_fault_type": sys_latency_by_type,
+        "test_days_per_asset": first_days,
+        "total_asset_days": first_days * len(asset_results),
+        **hybrid_sys,
+        "by_mechanism": by_mechanism,
     }
 
     return {
@@ -347,6 +465,7 @@ def plot_asset_diagnostics(
     gt_intervals: Sequence[GroundTruthInterval],
     threshold: float,
     asset_id: str,
+    low_power_threshold: Optional[float] = None,
     output_path: Optional[Path | str] = None,
 ) -> Path:
     """Generate two-panel diagnostic PNG comparing power, residuals, and fault intervals."""
@@ -369,7 +488,6 @@ def plot_asset_diagnostics(
         gridspec_kw={"height_ratios": [1.35, 1.0]},
     )
 
-    # ---- Top Panel: Raw Power vs Predicted Expected Power ----
     ax_top.plot(
         ts,
         df["power_kw"],
@@ -390,26 +508,13 @@ def plot_asset_diagnostics(
         zorder=4,
     )
 
-    # Ground-truth fault / dropout shaded regions (light red)
-    pred_starts = (
-        pd.to_datetime(pred_incidents["start_time"], utc=True).tolist()
-        if not pred_incidents.empty
-        else []
-    )
-    pred_ends = (
-        pd.to_datetime(pred_incidents["end_time"], utc=True).tolist()
-        if not pred_incidents.empty
-        else []
-    )
+    match_res = match_incidents_one_to_one(pred_incidents, gt_intervals)
+    matched_gt_set = {m.gt_idx for m in match_res.matched_pairs}
 
     gt_labeled = False
     missed_labeled = False
-    for g in gt_intervals:
-        is_detected = any(
-            p_s <= g.end_time and p_e >= g.start_time
-            for p_s, p_e in zip(pred_starts, pred_ends)
-        )
-        # Pad 1-min visual width slightly for short events so shading remains legible
+    for gt_idx, g in enumerate(gt_intervals):
+        is_detected = gt_idx in matched_gt_set
         end_vis = g.end_time + pd.Timedelta(minutes=1)
         if is_detected:
             lbl = "Ground-Truth Fault / Dropout" if not gt_labeled else None
@@ -434,12 +539,11 @@ def plot_asset_diagnostics(
             )
             ax_bot.axvspan(g.start_time, end_vis, color="#dc2626", alpha=0.22, zorder=2)
 
-    # Detected incident regions (light teal/blue-green hatched)
     det_labeled = False
     for _, inc in pred_incidents.iterrows():
         s_t = pd.Timestamp(inc["start_time"])
         e_t = pd.Timestamp(inc["end_time"]) + pd.Timedelta(minutes=1)
-        lbl = "Detected Incident" if not det_labeled else None
+        lbl = "Detected Incident (Hybrid)" if not det_labeled else None
         det_labeled = True
         ax_top.axvspan(
             s_t,
@@ -463,7 +567,6 @@ def plot_asset_diagnostics(
             zorder=2,
         )
 
-    # Mark harmless flickers to show debouncing against 1-min blips
     if "fault_type" in df.columns:
         flickers = df[df["fault_type"] == "harmless_flicker"]
         if not flickers.empty:
@@ -488,14 +591,13 @@ def plot_asset_diagnostics(
     ax_top.grid(True, linestyle=":", alpha=0.5)
     ax_top.legend(loc="upper left", ncol=3, fontsize=9, framealpha=0.92)
 
-    # ---- Bottom Panel: Normalized Residual Score (residual_z) & Threshold ----
     ax_bot.plot(
         ts,
         df["residual_z"],
         color="#4f46e5",
         linewidth=0.8,
         alpha=0.88,
-        label="Normalized Residual (residual_z)",
+        label="Signed Residual (residual_z)",
         zorder=3,
     )
     ax_bot.axhline(
@@ -503,17 +605,18 @@ def plot_asset_diagnostics(
         color="#dc2626",
         linestyle="--",
         linewidth=1.4,
-        label=f"Calibrated Threshold (±{threshold:.2f}σ)",
+        label=f"High-Power Threshold (+{threshold:.2f}σ)",
         zorder=4,
     )
-    ax_bot.axhline(
-        -threshold,
-        color="#dc2626",
-        linestyle="--",
-        linewidth=1.1,
-        alpha=0.75,
-        zorder=4,
-    )
+    if low_power_threshold is not None:
+        ax_bot.axhline(
+            -low_power_threshold,
+            color="#0d9488",
+            linestyle=":",
+            linewidth=1.2,
+            label=f"Low-Power Reference (-{low_power_threshold:.2f}σ)",
+            zorder=4,
+        )
     ax_bot.axhline(0.0, color="#64748b", linewidth=0.7, alpha=0.6, zorder=2)
 
     if "fault_type" in df.columns:
@@ -530,7 +633,7 @@ def plot_asset_diagnostics(
                 label="Harmless Flicker Spike",
             )
 
-    ax_bot.set_ylabel("Residual Z-Score (σ)", fontsize=11)
+    ax_bot.set_ylabel("Signed Residual Z-Score (σ)", fontsize=11)
     ax_bot.set_xlabel("Timestamp (UTC)", fontsize=11)
     ax_bot.grid(True, linestyle=":", alpha=0.5)
     ax_bot.legend(loc="upper left", ncol=3, fontsize=9, framealpha=0.92)
@@ -543,71 +646,117 @@ def plot_asset_diagnostics(
     return out_path
 
 
+def _fmt_num(val: Optional[float], fmt: str = ".2f") -> str:
+    return f"{val:{fmt}}" if val is not None else "N/A"
+
+
 def format_evaluation_summary(report: Dict[str, Any]) -> str:
-    """Format per-asset and system-level Test metrics as readable console tables."""
+    """Format strict 1-to-1 per-asset and system metrics across ML, Rule, and Hybrid."""
     lines: List[str] = []
-    sep = "=" * 100
-    sub_sep = "-" * 100
+    sep = "=" * 116
+    sub_sep = "-" * 116
 
     lines.append(sep)
-    lines.append("HELD-OUT TEST EVALUATION SUMMARY (DAYS 16–21)")
+    lines.append("HELD-OUT TEST EVALUATION (STRICT 1-TO-1 INCIDENT MATCHING, DAYS 16–21)")
     lines.append(sep)
     lines.append(
-        f"{'Asset':<15} | {'Thresh':>6} | {'ValP99':>6} | {'Prec':>6} | "
-        f"{'Recall':>6} | {'F1':>6} | {'False/Day':>9} | {'MeanLat(m)':>10} | {'MeanLat(h)':>10}"
+        f"{'Asset':<14} | {'Mode':<9} | {'Prec':>6} | {'Recall':>6} | {'F1':>6} | "
+        f"{'TP':>3} | {'FP':>3} | {'FN':>3} | {'False/Day':>9} | "
+        f"{'OnsetLat(m/h)':>15} | {'DetLat(m/h)':>15}"
     )
     lines.append(sub_sep)
 
     for asset_id, m in report["assets"].items():
-        val_p99 = f"{m['val_healthy_p99']:.2f}" if m["val_healthy_p99"] is not None else "N/A"
-        lat_m = f"{m['mean_latency_minutes']:.2f}" if m["mean_latency_minutes"] is not None else "N/A"
-        lat_h = f"{m['mean_latency_hours']:.3f}" if m["mean_latency_hours"] is not None else "N/A"
-        lines.append(
-            f"{asset_id:<15} | {m['calibrated_threshold']:>6.2f} | {val_p99:>6} | "
-            f"{m['precision']:>6.4f} | {m['recall']:>6.4f} | {m['f1']:>6.4f} | "
-            f"{m['false_alarms_per_day']:>9.4f} | {lat_m:>10} | {lat_h:>10}"
-        )
+        for mode in DETECTION_MODES:
+            mm = m["by_mechanism"][mode]
+            onset_str = (
+                f"{mm['mean_latency_from_onset_minutes']:.1f}m / "
+                f"{mm['mean_latency_from_onset_hours']:.2f}h"
+                if mm["mean_latency_from_onset_minutes"] is not None
+                else "N/A"
+            )
+            det_str = (
+                f"{mm['mean_latency_from_detectable_minutes']:.1f}m / "
+                f"{mm['mean_latency_from_detectable_hours']:.2f}h"
+                if mm["mean_latency_from_detectable_minutes"] is not None
+                else "N/A"
+            )
+            lines.append(
+                f"{asset_id:<14} | {mode:<9} | {mm['precision']:>6.4f} | {mm['recall']:>6.4f} | "
+                f"{mm['f1']:>6.4f} | {mm['tp']:>3} | {mm['fp']:>3} | {mm['fn']:>3} | "
+                f"{mm['false_alarms_per_day']:>9.4f} | {onset_str:>15} | {det_str:>15}"
+            )
+        lines.append(sub_sep)
 
     sys_m = report["system_summary"]
-    sys_lat_m = (
-        f"{sys_m['mean_latency_minutes']:.2f}"
-        if sys_m["mean_latency_minutes"] is not None
-        else "N/A"
-    )
-    sys_lat_h = (
-        f"{sys_m['mean_latency_hours']:.3f}"
-        if sys_m["mean_latency_hours"] is not None
-        else "N/A"
-    )
-    lines.append(sub_sep)
-    lines.append(
-        f"{'SYSTEM TOTAL':<15} | {'--':>6} | {'--':>6} | "
-        f"{sys_m['precision']:>6.4f} | {sys_m['recall']:>6.4f} | {sys_m['f1']:>6.4f} | "
-        f"{sys_m['false_alarms_per_day_system']:>9.4f} | {sys_lat_m:>10} | {sys_lat_h:>10}"
-    )
+    for mode in DETECTION_MODES:
+        sm = sys_m["by_mechanism"][mode]
+        onset_str = (
+            f"{sm['mean_latency_from_onset_minutes']:.1f}m / "
+            f"{sm['mean_latency_from_onset_hours']:.2f}h"
+            if sm["mean_latency_from_onset_minutes"] is not None
+            else "N/A"
+        )
+        det_str = (
+            f"{sm['mean_latency_from_detectable_minutes']:.1f}m / "
+            f"{sm['mean_latency_from_detectable_hours']:.2f}h"
+            if sm["mean_latency_from_detectable_minutes"] is not None
+            else "N/A"
+        )
+        lines.append(
+            f"{'SYSTEM TOTAL':<14} | {mode:<9} | {sm['precision']:>6.4f} | {sm['recall']:>6.4f} | "
+            f"{sm['f1']:>6.4f} | {sm['tp']:>3} | {sm['fp']:>3} | {sm['fn']:>3} | "
+            f"{sm['false_alarms_per_day_system']:>9.4f} | {onset_str:>15} | {det_str:>15}"
+        )
+
     lines.append(sep)
-    lines.append("DETECTION LATENCY BREAKDOWN BY FAULT TYPE (TEST SPLIT)")
+    lines.append("SYSTEM LATENCY BREAKDOWN BY FAULT TYPE & DETECTION MECHANISM")
     lines.append(sub_sep)
     lines.append(
-        f"{'Scope':<15} | {'Fault Type':<22} | {'Detected':>8} | "
-        f"{'MeanLat(m)':>10} | {'MeanLat(h)':>10}"
+        f"{'Mechanism':<10} | {'Fault Type':<20} | {'Detected':>8} | "
+        f"{'Onset Lat (min)':>15} | {'Onset Lat (hr)':>14} | "
+        f"{'DetLat (min)':>12} | {'DetLat (hr)':>11}"
     )
     lines.append(sub_sep)
 
-    for asset_id, m in report["assets"].items():
+    for mode in DETECTION_MODES:
         for f_type in FAULT_LATENCY_TYPES:
-            info = m["latency_by_fault_type"][f_type]
-            det_str = f"{info['detected_incidents']}/{info['total_incidents']}"
-            lm = f"{info['mean_latency_minutes']:.2f}" if info["mean_latency_minutes"] is not None else "N/A"
-            lh = f"{info['mean_latency_hours']:.3f}" if info["mean_latency_hours"] is not None else "N/A"
-            lines.append(f"{asset_id:<15} | {f_type:<22} | {det_str:>8} | {lm:>10} | {lh:>10}")
+            info = sys_m["by_mechanism"][mode]["latency_by_fault_type"][f_type]
+            det_cnt = f"{info['detected_incidents']}/{info['total_incidents']}"
+            lines.append(
+                f"{mode:<10} | {f_type:<20} | {det_cnt:>8} | "
+                f"{_fmt_num(info['mean_latency_from_onset_minutes']):>15} | "
+                f"{_fmt_num(info['mean_latency_from_onset_hours'], '.3f'):>14} | "
+                f"{_fmt_num(info['mean_latency_from_detectable_minutes']):>12} | "
+                f"{_fmt_num(info['mean_latency_from_detectable_hours'], '.3f'):>11}"
+            )
+        lines.append(sub_sep)
 
+    lines.append("GROUND-TRUTH INCIDENT ATTRIBUTION (TEST SPLIT)")
     lines.append(sub_sep)
-    for f_type in FAULT_LATENCY_TYPES:
-        info = sys_m["latency_by_fault_type"][f_type]
-        det_str = f"{info['detected_incidents']}/{info['total_incidents']}"
-        lm = f"{info['mean_latency_minutes']:.2f}" if info["mean_latency_minutes"] is not None else "N/A"
-        lh = f"{info['mean_latency_hours']:.3f}" if info["mean_latency_hours"] is not None else "N/A"
-        lines.append(f"{'SYSTEM':<15} | {f_type:<22} | {det_str:>8} | {lm:>10} | {lh:>10}")
+    lines.append(
+        f"{'Incident ID':<32} | {'Fault Type':<20} | {'Hybrid Trigger':<20} | "
+        f"{'ML':>3} | {'Rule':>4} | {'OnsetLat':>10} | {'DetLat':>9}"
+    )
+    lines.append(sub_sep)
+    for asset_id, m in report["assets"].items():
+        for g in m["ground_truth_incidents"]:
+            trig = g["hybrid_trigger_type"] or "MISSED"
+            ml_ok = "Yes" if g["detected_by_ml_only"] else "No"
+            ru_ok = "Yes" if g["detected_by_rule_only"] else "No"
+            olat = (
+                f"{g['hybrid_latency_from_onset_minutes']:.1f}m"
+                if g["hybrid_latency_from_onset_minutes"] is not None
+                else "N/A"
+            )
+            dlat = (
+                f"{g['hybrid_latency_from_detectable_minutes']:.1f}m"
+                if g["hybrid_latency_from_detectable_minutes"] is not None
+                else "N/A"
+            )
+            lines.append(
+                f"{g['incident_id']:<32} | {g['fault_type']:<20} | {trig:<20} | "
+                f"{ml_ok:>3} | {ru_ok:>4} | {olat:>10} | {dlat:>9}"
+            )
     lines.append(sep)
     return "\n".join(lines)

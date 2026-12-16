@@ -86,9 +86,10 @@ def main() -> None:
             f"[{asset_id}] Train RUNNING samples={detector.n_train_samples:,}, "
             f"R2={detector.train_r2:.5f}, RMSE={detector.train_rmse_kw:.3f} kW, "
             f"ResidualStd={detector.train_residual_std:.3f} kW | "
-            f"Val Healthy P99(|z|)={cal_res.healthy_val_p99:.2f}σ -> "
-            f"Calibrated Threshold={cal_res.best_threshold:.2f}σ "
-            f"(Val F1={cal_res.best_f1:.4f}, P={cal_res.best_precision:.4f}, R={cal_res.best_recall:.4f})"
+            f"Val Healthy P99(+z)={cal_res.healthy_val_p99:.2f}σ, "
+            f"P99(-z)={cal_res.healthy_val_neg_p99:.2f}σ -> "
+            f"HighThr={cal_res.best_threshold:.2f}σ, LowThr={cal_res.low_power_threshold:.2f}σ "
+            f"(Val Hybrid F1={cal_res.best_f1:.4f}, P={cal_res.best_precision:.4f}, R={cal_res.best_recall:.4f})"
         )
 
     saved = save_artifacts(detectors, artifacts_dir=args.artifacts_dir)
@@ -105,9 +106,10 @@ def main() -> None:
 
         fig_path = plot_asset_diagnostics(
             scored_df=res.scored_df,
-            pred_incidents=res.pred_incidents,
+            pred_incidents=res.pred_incidents_by_mode["hybrid"],
             gt_intervals=res.gt_intervals,
-            threshold=detectors[asset_id].calibrated_threshold,
+            threshold=detectors[asset_id].high_power_threshold,
+            low_power_threshold=detectors[asset_id].low_power_threshold,
             asset_id=asset_id,
             output_path=args.figures_dir / f"{asset_id}_diagnostics.png",
         )
