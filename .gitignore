@@ -1,0 +1,21 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Generated datasets (keep sample_data/ or small samples if committed)
+data/*.csv
+data/*.parquet
+
+# Model artifacts
+artifacts/*.joblib
+
+# IDE / OS
+.DS_Store
+Thumbs.db
