@@ -11,12 +11,18 @@
   "train_rmse_kw": 1.9411026716978013,
   "train_r2": 0.9984444653231889,
   "n_train_samples": 12612,
-  "calibrated_threshold": 2.5,
-  "val_healthy_p99": 2.4359590595229754,
+  "calibrated_threshold": 6.0,
+  "high_power_threshold": 6.0,
+  "low_power_threshold": 3.5,
+  "enable_high_power_detection": true,
+  "enable_low_power_detection": true,
+  "include_low_power_in_primary_ml": false,
+  "val_healthy_p99": 2.180667578758222,
+  "val_healthy_neg_p99": 2.0663702795651613,
   "off_power_max_kw": 1.0,
   "standby_power_min_kw": 5.0,
   "standby_power_max_kw": 12.0,
   "standby_power_kw": 8.5,
   "off_power_kw": 0.0,
-  "trained_at_utc": "2026-12-16T10:03:01.594516+00:00"
+  "trained_at_utc": "2026-12-16T13:21:29.709175+00:00"
 }
