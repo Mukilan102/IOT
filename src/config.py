@@ -107,6 +107,12 @@ DEFAULT_LOW_POWER_THRESHOLD: float = 3.5
 GRADUAL_DEGRADATION_DETECTABLE_PCT: float = 0.05
 
 # ---------------------------------------------------------------------------
+# Energy Waste Quantification & Root-Cause Diagnostics Constants
+# ---------------------------------------------------------------------------
+ELECTRICITY_COST_PER_KWH: float = 0.12
+SURGE_MAX_DURATION_MINUTES: int = 180
+
+# ---------------------------------------------------------------------------
 # Asset Configurations & Physical Bounds
 # ---------------------------------------------------------------------------
 @dataclass(frozen=True)
