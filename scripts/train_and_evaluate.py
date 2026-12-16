@@ -17,12 +17,15 @@ import pandas as pd
 from src.alarms import CalibrationResult, calibrate_threshold
 from src.config import (
     ARTIFACTS_DIR,
+    ASSET_CONFIGS,
     ASSET_IDS,
     DATA_DIR,
     FIGURES_DIR,
     RANDOM_SEED,
     REPORTS_DIR,
     SPLIT_COL,
+    STATE_COL,
+    TIMESTAMP_COL,
 )
 from src.data_gen import generate_all_assets
 from src.evaluate import (
@@ -102,6 +105,16 @@ def main() -> None:
     for asset_id in ASSET_IDS:
         df = transformed[asset_id]
         test_df = df[df[SPLIT_COL] == "test"].copy()
+        # Export clean Test sample CSV (without ground-truth columns) for API/UI demo
+        args.data_dir.mkdir(parents=True, exist_ok=True)
+        raw_test_path = args.data_dir / f"{asset_id}_raw.parquet"
+        if raw_test_path.exists():
+            raw_df = pd.read_parquet(raw_test_path)
+            cfg = ASSET_CONFIGS[asset_id]
+            sample_cols = [TIMESTAMP_COL, "asset_id", STATE_COL, *cfg.sensor_cols]
+            raw_df.loc[raw_df[SPLIT_COL] == "test", sample_cols].to_csv(
+                args.data_dir / f"test_sample_{asset_id}.csv", index=False
+            )
         res = evaluate_asset_test(detectors[asset_id], test_df)
         eval_results[asset_id] = res
 

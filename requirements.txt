@@ -9,3 +9,4 @@ python-multipart==0.0.20
 matplotlib==3.10.0
 pytest==8.3.4
 pyarrow==18.1.0
+httpx==0.28.1

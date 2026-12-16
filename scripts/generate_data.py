@@ -15,11 +15,13 @@ if str(PROJECT_ROOT) not in sys.path:
 import pandas as pd
 
 from src.config import (
+    ASSET_CONFIGS,
     ASSET_IDS,
     DATA_DIR,
     RANDOM_SEED,
     SPLIT_COL,
     STATE_COL,
+    TIMESTAMP_COL,
 )
 from src.data_gen import generate_all_assets
 from src.features import split_features_and_targets, transform_telemetry
@@ -129,6 +131,10 @@ def save_datasets(
     for asset_id, raw_df in datasets.items():
         if file_format in ("csv", "both"):
             raw_df.to_csv(output_dir / f"{asset_id}_raw.csv", index=False)
+            cfg = ASSET_CONFIGS[asset_id]
+            sample_cols = [TIMESTAMP_COL, "asset_id", STATE_COL, *cfg.sensor_cols]
+            test_sample = raw_df.loc[raw_df[SPLIT_COL] == "test", sample_cols]
+            test_sample.to_csv(output_dir / f"test_sample_{asset_id}.csv", index=False)
         if file_format in ("parquet", "both"):
             raw_df.to_parquet(output_dir / f"{asset_id}_raw.parquet", index=False)
             transformed[asset_id].to_parquet(
