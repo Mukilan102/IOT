@@ -1,0 +1,21 @@
+{
+  "asset_id": "compressor_01",
+  "feature_cols": [
+    "airflow_cfm",
+    "discharge_pressure_bar",
+    "motor_temp_c"
+  ],
+  "train_residual_std": 1.7318569863639501,
+  "train_residual_mean": -1.5902955593751737e-14,
+  "train_rmse_kw": 1.7317796350614545,
+  "train_r2": 0.9971030902852315,
+  "n_train_samples": 11195,
+  "calibrated_threshold": 2.5,
+  "val_healthy_p99": 2.3446544963613167,
+  "off_power_max_kw": 1.0,
+  "standby_power_min_kw": 3.5,
+  "standby_power_max_kw": 8.5,
+  "standby_power_kw": 6.0,
+  "off_power_kw": 0.0,
+  "trained_at_utc": "2026-12-16T10:03:02.382713+00:00"
+}
