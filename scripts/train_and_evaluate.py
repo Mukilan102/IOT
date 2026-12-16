@@ -29,6 +29,7 @@ from src.evaluate import (
     AssetEvaluationResult,
     evaluate_asset_test,
     evaluate_system,
+    format_energy_audit_summary,
     format_evaluation_summary,
     plot_asset_diagnostics,
     save_evaluation_report,
@@ -121,6 +122,8 @@ def main() -> None:
     )
     print(f"Saved evaluation metrics JSON: {report_path}\n")
     print(format_evaluation_summary(report))
+    print()
+    print(format_energy_audit_summary(report))
 
 
 if __name__ == "__main__":

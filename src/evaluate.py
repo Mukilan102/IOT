@@ -28,6 +28,7 @@ from src.alarms import (
 )
 from src.config import (
     ASSET_CONFIGS,
+    ELECTRICITY_COST_PER_KWH,
     FIGURES_DIR,
     REPORTS_DIR,
     SPLIT_COL,
@@ -35,6 +36,7 @@ from src.config import (
     TEST_DAYS,
     TIMESTAMP_COL,
 )
+from src.energy import compute_interval_excess_energy, summarize_audit
 from src.models import HybridAssetDetector
 
 FAULT_LATENCY_TYPES: Tuple[str, ...] = (
@@ -277,6 +279,55 @@ def evaluate_asset_test(
         else 0.0
     )
 
+    # Energy Waste & Root-Cause Diagnostics (confirmed hybrid incidents vs ground-truth)
+    audit = summarize_audit(
+        scored_df=scored_df,
+        incidents_df=pred_by_mode["hybrid"],
+        asset_id=detector.asset_id,
+        tariff_usd_per_kwh=ELECTRICITY_COST_PER_KWH,
+    )
+
+    if "fault_type" in test_sub.columns and "true_expected_power_kw" in test_sub.columns:
+        gt_phys_mask = test_sub["fault_type"].isin(["power_surge", "gradual_degradation"])
+        gt_excess_kwh, gt_waste_cost_usd = compute_interval_excess_energy(
+            seg=test_sub.loc[gt_phys_mask],
+            tariff_usd_per_kwh=ELECTRICITY_COST_PER_KWH,
+            expected_col="true_expected_power_kw",
+        )
+    else:
+        gt_excess_kwh, gt_waste_cost_usd = 0.0, 0.0
+
+    # Verify $0.00 phantom waste on healthy days and sensor/telemetry glitches
+    gt_phys_intervals = [
+        g for g in gt_intervals if g.fault_type in ("power_surge", "gradual_degradation")
+    ]
+    healthy_phantom_usd = 0.0
+    for inc in audit["incidents"]:
+        s_t = pd.Timestamp(inc["start_time"])
+        e_t = pd.Timestamp(inc["end_time"])
+        overlaps_phys = any(s_t <= g.end_time and e_t >= g.start_time for g in gt_phys_intervals)
+        if not overlaps_phys:
+            healthy_phantom_usd += float(inc["waste_cost_usd"])
+
+    bd = audit["breakdown_by_root_cause"]
+    frozen_waste_usd = float(bd.get("frozen_sensor", {}).get("waste_cost_usd", 0.0))
+    dropout_waste_usd = float(bd.get("comm_dropout", {}).get("waste_cost_usd", 0.0))
+    pred_kwh = float(audit["total_excess_kwh"])
+    pred_usd = float(audit["total_waste_cost_usd"])
+    err_kwh = round(pred_kwh - gt_excess_kwh, 4)
+    err_pct = round(100.0 * err_kwh / gt_excess_kwh, 2) if gt_excess_kwh > 0.0 else 0.0
+
+    energy_audit = {
+        **audit,
+        "ground_truth_excess_kwh": gt_excess_kwh,
+        "ground_truth_waste_cost_usd": gt_waste_cost_usd,
+        "energy_estimation_error_kwh": err_kwh,
+        "energy_estimation_error_pct": err_pct,
+        "healthy_phantom_waste_cost_usd": round(healthy_phantom_usd, 4),
+        "frozen_sensor_waste_cost_usd": round(frozen_waste_usd, 4),
+        "comm_dropout_waste_cost_usd": round(dropout_waste_usd, 4),
+    }
+
     hybrid_m = mode_summaries["hybrid"]
     metrics: Dict[str, Any] = {
         "asset_id": detector.asset_id,
@@ -293,6 +344,7 @@ def evaluate_asset_test(
         # Top-level hybrid summary (1-to-1 matched)
         **hybrid_m,
         "by_mechanism": mode_summaries,
+        "energy_audit": energy_audit,
         "low_power_anomalies": {
             "count": int(len(low_power_incidents)),
             "incidents": _serialize_incidents(low_power_incidents),
@@ -434,12 +486,79 @@ def evaluate_system(
     hybrid_sys = by_mechanism["hybrid"]
     first_days = next(iter(asset_results.values())).metrics["test_days"] if asset_results else 0.0
 
+    # Portfolio-level energy waste & root-cause summary
+    port_pred_kwh = round(
+        sum(r.metrics["energy_audit"]["total_excess_kwh"] for r in asset_results.values()), 4
+    )
+    port_pred_usd = round(
+        sum(r.metrics["energy_audit"]["total_waste_cost_usd"] for r in asset_results.values()), 4
+    )
+    port_gt_kwh = round(
+        sum(r.metrics["energy_audit"]["ground_truth_excess_kwh"] for r in asset_results.values()), 4
+    )
+    port_gt_usd = round(
+        sum(r.metrics["energy_audit"]["ground_truth_waste_cost_usd"] for r in asset_results.values()), 4
+    )
+    port_phantom_usd = round(
+        sum(r.metrics["energy_audit"]["healthy_phantom_waste_cost_usd"] for r in asset_results.values()), 4
+    )
+    port_frozen_usd = round(
+        sum(r.metrics["energy_audit"]["frozen_sensor_waste_cost_usd"] for r in asset_results.values()), 4
+    )
+    port_dropout_usd = round(
+        sum(r.metrics["energy_audit"]["comm_dropout_waste_cost_usd"] for r in asset_results.values()), 4
+    )
+    port_err_kwh = round(port_pred_kwh - port_gt_kwh, 4)
+    port_err_pct = round(100.0 * port_err_kwh / port_gt_kwh, 2) if port_gt_kwh > 0.0 else 0.0
+
+    port_breakdown: Dict[str, Dict[str, Any]] = {}
+    for r in asset_results.values():
+        for code, info in r.metrics["energy_audit"]["breakdown_by_root_cause"].items():
+            if code not in port_breakdown:
+                port_breakdown[code] = {
+                    "count": 0,
+                    "is_physical_fault": info["is_physical_fault"],
+                    "excess_kwh": 0.0,
+                    "waste_cost_usd": 0.0,
+                }
+            port_breakdown[code]["count"] += int(info["count"])
+            port_breakdown[code]["excess_kwh"] = round(
+                port_breakdown[code]["excess_kwh"] + float(info["excess_kwh"]), 4
+            )
+            port_breakdown[code]["waste_cost_usd"] = round(
+                port_breakdown[code]["waste_cost_usd"] + float(info["waste_cost_usd"]), 4
+            )
+
+    portfolio_energy_audit = {
+        "tariff_usd_per_kwh": ELECTRICITY_COST_PER_KWH,
+        "total_incidents": sum(
+            r.metrics["energy_audit"]["total_incidents"] for r in asset_results.values()
+        ),
+        "physical_fault_count": sum(
+            r.metrics["energy_audit"]["physical_fault_count"] for r in asset_results.values()
+        ),
+        "sensor_glitch_count": sum(
+            r.metrics["energy_audit"]["sensor_glitch_count"] for r in asset_results.values()
+        ),
+        "predicted_excess_kwh": port_pred_kwh,
+        "predicted_waste_cost_usd": port_pred_usd,
+        "ground_truth_excess_kwh": port_gt_kwh,
+        "ground_truth_waste_cost_usd": port_gt_usd,
+        "energy_estimation_error_kwh": port_err_kwh,
+        "energy_estimation_error_pct": port_err_pct,
+        "healthy_phantom_waste_cost_usd": port_phantom_usd,
+        "frozen_sensor_waste_cost_usd": port_frozen_usd,
+        "comm_dropout_waste_cost_usd": port_dropout_usd,
+        "breakdown_by_root_cause": port_breakdown,
+    }
+
     system_summary: Dict[str, Any] = {
         "n_assets": len(asset_results),
         "test_days_per_asset": first_days,
         "total_asset_days": first_days * len(asset_results),
         **hybrid_sys,
         "by_mechanism": by_mechanism,
+        "energy_audit": portfolio_energy_audit,
     }
 
     return {
@@ -758,5 +877,61 @@ def format_evaluation_summary(report: Dict[str, Any]) -> str:
                 f"{g['incident_id']:<32} | {g['fault_type']:<20} | {trig:<20} | "
                 f"{ml_ok:>3} | {ru_ok:>4} | {olat:>10} | {dlat:>9}"
             )
+    lines.append(sep)
+    return "\n".join(lines)
+
+
+def format_energy_audit_summary(report: Dict[str, Any]) -> str:
+    """Format Test split energy waste & root-cause diagnostics summary tables."""
+    lines: List[str] = []
+    sep = "=" * 116
+    sub_sep = "-" * 116
+
+    lines.append(sep)
+    lines.append("ENERGY WASTE & ROOT-CAUSE DIAGNOSTICS AUDIT (HELD-OUT TEST SPLIT, $0.12/kWh)")
+    lines.append(sep)
+    lines.append(
+        f"{'Asset':<14} | {'Incidents':>9} | {'Phys':>4} | {'Glitch':>6} | "
+        f"{'Pred kWh':>10} | {'GT kWh':>10} | {'Pred Cost':>10} | {'GT Cost':>10} | "
+        f"{'Err %':>7} | {'Phantom($)':>10}"
+    )
+    lines.append(sub_sep)
+
+    for asset_id, m in report["assets"].items():
+        ea = m["energy_audit"]
+        lines.append(
+            f"{asset_id:<14} | {ea['total_incidents']:>9} | {ea['physical_fault_count']:>4} | "
+            f"{ea['sensor_glitch_count']:>6} | {ea['total_excess_kwh']:>10.2f} | "
+            f"{ea['ground_truth_excess_kwh']:>10.2f} | ${ea['total_waste_cost_usd']:>9.2f} | "
+            f"${ea['ground_truth_waste_cost_usd']:>9.2f} | "
+            f"{ea['energy_estimation_error_pct']:>6.2f}% | "
+            f"${ea['healthy_phantom_waste_cost_usd']:>9.2f}"
+        )
+
+    pea = report["system_summary"]["energy_audit"]
+    lines.append(sub_sep)
+    lines.append(
+        f"{'PORTFOLIO':<14} | {pea['total_incidents']:>9} | {pea['physical_fault_count']:>4} | "
+        f"{pea['sensor_glitch_count']:>6} | {pea['predicted_excess_kwh']:>10.2f} | "
+        f"{pea['ground_truth_excess_kwh']:>10.2f} | ${pea['predicted_waste_cost_usd']:>9.2f} | "
+        f"${pea['ground_truth_waste_cost_usd']:>9.2f} | "
+        f"{pea['energy_estimation_error_pct']:>6.2f}% | "
+        f"${pea['healthy_phantom_waste_cost_usd']:>9.2f}"
+    )
+
+    lines.append(sep)
+    lines.append("PORTFOLIO ROOT-CAUSE BREAKDOWN")
+    lines.append(sub_sep)
+    lines.append(
+        f"{'Root Cause Code':<25} | {'Category':<14} | {'Count':>5} | "
+        f"{'Excess kWh':>12} | {'Waste Cost ($)':>14}"
+    )
+    lines.append(sub_sep)
+    for code, info in sorted(pea["breakdown_by_root_cause"].items()):
+        cat = "Physical" if info["is_physical_fault"] else "Sensor/Comms"
+        lines.append(
+            f"{code:<25} | {cat:<14} | {info['count']:>5} | "
+            f"{info['excess_kwh']:>12.2f} | ${info['waste_cost_usd']:>13.2f}"
+        )
     lines.append(sep)
     return "\n".join(lines)
